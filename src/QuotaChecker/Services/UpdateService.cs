@@ -404,108 +404,225 @@ public sealed class UpdateService
     }
 
     /// <summary>
-    /// 启动无窗口的 PowerShell 更新器（等主程序退出 → 替换 app\ 与根目录文件 → 重启）。
-    /// 用 -EncodedCommand 传参，没有引号/编码问题。
+    /// 启动新版本自身作为「更新应用器」：等待旧进程退出 → 替换文件 → 启动新版本。
+    /// 不使用脚本引擎（PowerShell 等），只做常规文件操作，避免被杀软误判为脚本释放器。
     /// </summary>
     public static void LaunchUpdater(string stagingRoot, string installRoot)
     {
-        var currentPid = Environment.ProcessId;
-        var exePath = Path.Combine(installRoot, "app", "QuotaChecker.exe");
+        var stagingExe = Path.Combine(stagingRoot, "app", "QuotaChecker.exe");
+        if (!File.Exists(stagingExe))
+        {
+            throw new InvalidOperationException("更新包内缺少主程序，无法完成更新。");
+        }
 
-        // 模板里已带单引号，替换时只需把路径内的 ' 转义成 ''（不能再加一层引号）
-        const string scriptTemplate = @"
-$target = __PID__
-for ($i = 0; $i -lt 30; $i++) {
-    if (-not (Get-Process -Id $target -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Seconds 1
-}
-Start-Sleep -Milliseconds 1500
-$src = '__SRC__'
-$dst = '__DST__'
-$exe = '__EXE__'
-$log = Join-Path $dst 'update-result.txt'
-$srcApp = Join-Path $src 'app'
-$dstApp = Join-Path $dst 'app'
-try {
-    # 1) 尽量整目录替换（文件可能仍被占用，重试几次）
-    $removed = $false
-    for ($t = 0; $t -lt 12; $t++) {
-        try {
-            if (Test-Path $dstApp) { Remove-Item $dstApp -Recurse -Force -ErrorAction Stop }
-            $removed = $true
-            break
-        } catch { Start-Sleep -Milliseconds 700 }
+        var psi = new ProcessStartInfo
+        {
+            FileName = stagingExe,
+            WorkingDirectory = Path.Combine(stagingRoot, "app"),
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add(ApplyUpdateSwitch);
+        psi.ArgumentList.Add(installRoot);
+        psi.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        if (Process.Start(psi) is null)
+        {
+            throw new InvalidOperationException("无法启动更新应用器。");
+        }
     }
 
-    # 2) 拷贝内容（注意用 app\* 而不是 app，否则目标存在时会嵌套成 app\app）
-    if (-not (Test-Path $dstApp)) { New-Item -ItemType Directory -Force -Path $dstApp | Out-Null }
-    Copy-Item -Path (Join-Path $srcApp '*') -Destination $dstApp -Recurse -Force -ErrorAction Stop
+    /// <summary>命令行开关：以「更新应用器」身份运行。</summary>
+    public const string ApplyUpdateSwitch = "--apply-update";
 
-    # 3) 防御：清掉可能历史遗留的嵌套目录
-    $nested = Join-Path $dstApp 'app'
-    if (Test-Path $nested) { Remove-Item $nested -Recurse -Force -ErrorAction SilentlyContinue }
-
-    # 4) 根目录文件（启动器 / 说明）
-    Get-ChildItem $src -File | Copy-Item -Destination $dst -Force -ErrorAction Stop
-
-    # 5) 删除新包里已不存在的旧根文件（按清单比对；保留用户数据与日志）
-    $manifestFile = Join-Path $src 'package-manifest.txt'
-    if (Test-Path $manifestFile) {
-        $keep = @{}
-        foreach ($line in (Get-Content $manifestFile -Encoding UTF8)) {
-            $n = $line.Trim()
-            if ($n.Length -gt 0) { $keep[$n] = $true }
+    /// <summary>
+    /// 若以 <see cref="ApplyUpdateSwitch"/> 启动，则执行更新并返回 true（调用方应直接退出）。
+    /// </summary>
+    public static bool TryRunAsUpdateApplier()
+    {
+        var args = Environment.GetCommandLineArgs();
+        var index = Array.LastIndexOf(args, ApplyUpdateSwitch);
+        if (index < 0 || index + 2 >= args.Length)
+        {
+            return false;
         }
-        # 用户数据 / 运行产物不参与清理
-        foreach ($reserved in @('keys.json', 'keys.json.bak', 'update-result.txt', 'update.json')) { $keep[$reserved] = $true }
 
-        Get-ChildItem $dst -File | ForEach-Object {
-            if (-not $keep.ContainsKey($_.Name)) {
-                try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch { }
+        var installRoot = args[index + 1];
+        if (!int.TryParse(args[index + 2], out var oldPid) || installRoot.Length == 0)
+        {
+            return false;
+        }
+
+        var stagingRoot = Directory.GetParent(
+            AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))?.FullName;
+        if (stagingRoot is null)
+        {
+            return false;
+        }
+
+        ApplyUpdate(stagingRoot, installRoot, oldPid);
+        return true;
+    }
+
+    /// <summary>等待旧进程退出 → 替换 app\ 与根目录文件 → 启动新版本。结果写入 update-result.txt。</summary>
+    private static void ApplyUpdate(string stagingRoot, string installRoot, int oldPid)
+    {
+        var log = Path.Combine(installRoot, "update-result.txt");
+
+        try
+        {
+            WaitForExit(oldPid, TimeSpan.FromSeconds(60));
+            Thread.Sleep(800);
+
+            var sourceApp = Path.Combine(stagingRoot, "app");
+            var targetApp = Path.Combine(installRoot, "app");
+            if (!Directory.Exists(sourceApp))
+            {
+                throw new DirectoryNotFoundException("更新包内缺少 app 目录。");
+            }
+
+            // 1) 替换 app 目录（失败重试，避免残留句柄）
+            for (var attempt = 0; attempt < 12; attempt++)
+            {
+                try
+                {
+                    if (Directory.Exists(targetApp))
+                    {
+                        Directory.Delete(targetApp, true);
+                    }
+
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Thread.Sleep(700);
+                }
+            }
+
+            CopyDirectory(sourceApp, targetApp);
+
+            // 2) 根目录文件 + 按清单清理旧文件
+            CopyRootFiles(stagingRoot, installRoot);
+
+            // 3) 校验主程序确实被替换
+            var targetExe = Path.Combine(targetApp, "QuotaChecker.exe");
+            var sourceExe = Path.Combine(sourceApp, "QuotaChecker.exe");
+            var newVersion = File.Exists(targetExe)
+                ? FileVersionInfo.GetVersionInfo(targetExe).FileVersion ?? "(unknown)"
+                : "(missing)";
+            var sourceVersion = FileVersionInfo.GetVersionInfo(sourceExe).FileVersion ?? "(unknown)";
+            if (newVersion != sourceVersion)
+            {
+                throw new IOException($"主程序未替换成功（目标 {newVersion} / 源 {sourceVersion}）。");
+            }
+
+            File.WriteAllText(log, $"OK {newVersion} {DateTime.Now:yyyy-MM-dd HH:mm:ss}", Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            try { File.WriteAllText(log, "FAIL " + ex.Message, Encoding.UTF8); } catch { }
+        }
+        finally
+        {
+            // 始终尝试启动安装目录里的程序，避免更新失败后用户无程序可用
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = Path.Combine(installRoot, "app", "QuotaChecker.exe"),
+                    WorkingDirectory = Path.Combine(installRoot, "app"),
+                    UseShellExecute = true,
+                });
+            }
+            catch
+            {
+                // 启动失败时用户仍可手动双击
             }
         }
     }
 
-    # 6) 校验主程序确实被换成新版本
-    $newVer = (Get-Item $exe).VersionInfo.FileVersion
-    $oldVer = (Get-Item (Join-Path $srcApp 'QuotaChecker.exe')).VersionInfo.FileVersion
-    if ($newVer -ne $oldVer) { throw (""exe not replaced: dst=$newVer src=$oldVer"") }
-
-    Set-Content -Path $log -Value (""OK $newVer $(Get-Date -Format s)"") -Encoding UTF8
-} catch {
-    Set-Content -Path $log -Value (""FAIL $($_.Exception.Message)"") -Encoding UTF8
-}
-Start-Process -FilePath $exe -WorkingDirectory (Join-Path $dst 'app')
-";
-        var script = scriptTemplate
-            .Replace("__PID__", currentPid.ToString(System.Globalization.CultureInfo.InvariantCulture))
-            .Replace("__SRC__", stagingRoot.Replace("'", "''"))
-            .Replace("__DST__", installRoot.Replace("'", "''"))
-            .Replace("__EXE__", exePath.Replace("'", "''"));
-
-        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-
-        var psi = new ProcessStartInfo
+    private static void WaitForExit(int pid, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
         {
-            FileName = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.System),
-                "WindowsPowerShell", "v1.0", "powershell.exe"),
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        psi.ArgumentList.Add("-NoProfile");
-        psi.ArgumentList.Add("-NonInteractive");
-        psi.ArgumentList.Add("-ExecutionPolicy");
-        psi.ArgumentList.Add("Bypass");
-        psi.ArgumentList.Add("-EncodedCommand");
-        psi.ArgumentList.Add(encoded);
+            try
+            {
+                using var process = Process.GetProcessById(pid);
+                if (process.HasExited)
+                {
+                    return;
+                }
+            }
+            catch (ArgumentException)
+            {
+                return; // 进程已不存在
+            }
 
-        if (Process.Start(psi) is null)
-        {
-            throw new InvalidOperationException("无法启动更新器。");
+            Thread.Sleep(500);
         }
     }
 
+    private static void CopyDirectory(string source, string target)
+    {
+        Directory.CreateDirectory(target);
+
+        foreach (var dir in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
+        {
+            Directory.CreateDirectory(Path.Combine(target, Path.GetRelativePath(source, dir)));
+        }
+
+        foreach (var file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var destination = Path.Combine(target, Path.GetRelativePath(source, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(file, destination, overwrite: true);
+        }
+    }
+
+    /// <summary>复制根目录文件，并按 package-manifest.txt 删除新版已不存在的旧文件。</summary>
+    private static void CopyRootFiles(string stagingRoot, string installRoot)
+    {
+        foreach (var file in Directory.GetFiles(stagingRoot))
+        {
+            var name = Path.GetFileName(file);
+            if (name.Equals("update-result.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            File.Copy(file, Path.Combine(installRoot, name), overwrite: true);
+        }
+
+        var manifest = Path.Combine(stagingRoot, "package-manifest.txt");
+        if (!File.Exists(manifest))
+        {
+            return;
+        }
+
+        var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in File.ReadAllLines(manifest))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length > 0)
+            {
+                keep.Add(trimmed);
+            }
+        }
+
+        // 用户数据与运行产物不参与清理
+        foreach (var reserved in new[] { "keys.json", "keys.json.bak", "update-result.txt", "update.json" })
+        {
+            keep.Add(reserved);
+        }
+
+        foreach (var file in Directory.GetFiles(installRoot))
+        {
+            if (!keep.Contains(Path.GetFileName(file)))
+            {
+                try { File.Delete(file); } catch { /* 被占用就跳过 */ }
+            }
+        }
+    }
     /// <summary>
     /// 清理安装根目录下已废弃的外层文件（旧启动器名等）。
     /// 在程序启动时执行，这样即使用户是用旧版更新器升级上来的，也能立刻清理干净。
